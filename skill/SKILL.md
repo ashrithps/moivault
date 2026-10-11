@@ -456,6 +456,17 @@ upload, sync, context, stats, chunk, people list/docs/aliases, usage, auth statu
 
 For these commands, describe what you're about to do and wait for explicit user approval before executing.
 
+## Updates
+
+moivault updates itself (installs from install.sh, every ~6 hours, in the background). It says so on stderr:
+
+- `moivault: installing X in the background …` / `moivault: updated A → B.` — nothing to do; mention it to the user in passing.
+- `moivault: X is available …` — automatic updates are off: tell the user, and run `moivault update` if they agree.
+- `Your vault needs moivault X or newer` — this command was refused; moivault has already tried to update itself, so run the command again.
+- Over MCP, a `[moivault]` line on a tool result means the server installed an update and must restart: ask the user to restart the MCP server or reload you. `vault_update` checks (or, with `install: true`, installs) on request.
+
+`moivault update --check` shows the version; `moivault update --auto off|on` turns automatic updates off or on.
+
 ## Error Handling
 
 - "Vault is locked" / "not paired" → the user connects from the app: Settings → AI agents → Connect an agent

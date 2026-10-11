@@ -500,6 +500,15 @@ var init_keyExchange = __esm({
   }
 });
 
+// src/version.ts
+var VERSION;
+var init_version = __esm({
+  "src/version.ts"() {
+    "use strict";
+    VERSION = true ? "0.4.0" : "0.0.0-dev";
+  }
+});
+
 // src/browser/secrets.ts
 import crypto4 from "crypto";
 function isSecretField(key, value) {
@@ -1071,8 +1080,8 @@ function computeDocPaths(docs, ctx) {
   }
   return paths;
 }
-function displayPath(path12) {
-  return PATH_DISPLAY_PREFIX + path12;
+function displayPath(path13) {
+  return PATH_DISPLAY_PREFIX + path13;
 }
 function normalizePathQuery(input) {
   let p = String(input ?? "").trim().replace(/\\/g, "/");
@@ -1827,11 +1836,11 @@ function sealChunkText(text2) {
 }
 function restoreSecrets(payload, original, row) {
   const out = { ...payload };
-  const at = (obj, path12) => path12.reduce((o, k) => o == null ? void 0 : o[k], obj);
-  const walk = (value, path12) => {
-    if (isSealedField(value)) return at(original.fields, path12);
-    if (Array.isArray(value)) return value.map((v, i) => walk(v, [...path12, i]));
-    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v, [...path12, k])]));
+  const at = (obj, path13) => path13.reduce((o, k) => o == null ? void 0 : o[k], obj);
+  const walk = (value, path13) => {
+    if (isSealedField(value)) return at(original.fields, path13);
+    if (Array.isArray(value)) return value.map((v, i) => walk(v, [...path13, i]));
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v, [...path13, k])]));
     return value;
   };
   out.fields = Object.fromEntries(
@@ -2537,10 +2546,293 @@ var init_client = __esm({
   }
 });
 
-// src/core/connection.ts
+// src/core/update.ts
+var update_exports = {};
+__export(update_exports, {
+  CHECK_INTERVAL_MS: () => CHECK_INTERVAL_MS,
+  applyUpdate: () => applyUpdate,
+  autoUpdateEnabled: () => autoUpdateEnabled,
+  checkForUpdate: () => checkForUpdate,
+  compareVersions: () => compareVersions,
+  installDir: () => installDir,
+  readUpdateState: () => readUpdateState,
+  startUpdateTimer: () => startUpdateTimer,
+  takeUpdateNotice: () => takeUpdateNotice,
+  updateNoticeBeforeCommand: () => updateNoticeBeforeCommand
+});
 import fs3 from "fs";
-import os2 from "os";
 import path3 from "path";
+import os2 from "os";
+import { spawn, spawnSync as spawnSync2 } from "child_process";
+import { createHash } from "crypto";
+function skillRoots() {
+  const home = os2.homedir();
+  const config = process.env.XDG_CONFIG_HOME || path3.join(home, ".config");
+  return [
+    path3.join(home, ".claude/skills"),
+    path3.join(home, ".codex/skills"),
+    path3.join(home, ".cursor/skills"),
+    path3.join(home, ".windsurf/skills"),
+    path3.join(home, ".agents/skills"),
+    path3.join(home, ".gemini/antigravity/skills"),
+    path3.join(home, ".github-copilot/skills"),
+    path3.join(home, ".trae/skills"),
+    path3.join(home, ".kilo/skills"),
+    path3.join(home, ".augment/skills"),
+    path3.join(home, ".aider/skills"),
+    path3.join(config, "agents/skills"),
+    path3.join(config, "goose/skills"),
+    path3.join(config, "opencode/skills")
+  ];
+}
+function compareVersions(a, b) {
+  const parts = (s) => s.split(/[-+]/)[0].split(".").map((n) => parseInt(n, 10) || 0);
+  const x = parts(a), y = parts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+function statePath() {
+  return path3.join(getConfigDir(), "update.json");
+}
+function readUpdateState() {
+  try {
+    return JSON.parse(fs3.readFileSync(statePath(), "utf-8"));
+  } catch {
+    return {};
+  }
+}
+function writeUpdateState(patch) {
+  const next = { ...readUpdateState(), ...patch };
+  for (const k of Object.keys(next)) if (next[k] === void 0) delete next[k];
+  fs3.writeFileSync(statePath(), JSON.stringify(next, null, 2), { mode: 384 });
+}
+function autoUpdateEnabled() {
+  if (process.env.MOIVAULT_NO_AUTO_UPDATE === "1") return false;
+  return loadConfig().autoUpdate !== false;
+}
+function checksDisabled() {
+  return process.env.MOIVAULT_NO_UPDATE_CHECK === "1" || process.env.CI === "true";
+}
+function installDir() {
+  const script = process.argv[1];
+  if (!script) return null;
+  let real;
+  try {
+    real = fs3.realpathSync(script);
+  } catch {
+    return null;
+  }
+  if (path3.basename(real) !== "moivault.js") return null;
+  const dir = path3.dirname(real);
+  try {
+    const pkg = JSON.parse(fs3.readFileSync(path3.join(dir, "package.json"), "utf-8"));
+    return pkg?.name === "moivault" ? dir : null;
+  } catch {
+    return null;
+  }
+}
+async function fetchFile(rel) {
+  if (LOCAL_SOURCE) return fs3.readFileSync(path3.join(LOCAL_SOURCE, rel));
+  const res = await fetch(`https://raw.githubusercontent.com/${REPO}/${BRANCH}/${rel}`, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS * (rel.endsWith(".js") ? 6 : 1)),
+    headers: { "Cache-Control": "no-cache" }
+  });
+  if (!res.ok) throw new Error(`fetching ${rel}: HTTP ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+async function fetchPublishedPackage() {
+  const pkg = JSON.parse((await fetchFile("package.json")).toString("utf-8"));
+  if (typeof pkg?.version !== "string" || !/^\d+\.\d+\.\d+/.test(pkg.version)) {
+    throw new Error("the published package.json has no version");
+  }
+  return pkg;
+}
+async function checkForUpdate(opts = {}) {
+  const state2 = readUpdateState();
+  const fresh = state2.checkedAt && Date.now() - state2.checkedAt < CHECK_INTERVAL_MS;
+  let latest = state2.latest ?? null;
+  if (opts.force || !fresh || !latest) {
+    try {
+      latest = (await fetchPublishedPackage()).version;
+      writeUpdateState({ checkedAt: Date.now(), latest, lastError: void 0 });
+    } catch (err) {
+      writeUpdateState({ checkedAt: Date.now(), lastError: err.message });
+    }
+  }
+  return { current: VERSION, latest, available: !!latest && compareVersions(latest, VERSION) > 0 };
+}
+function lockPath() {
+  return path3.join(getConfigDir(), "update.lock");
+}
+function takeLock() {
+  try {
+    fs3.mkdirSync(lockPath());
+    return true;
+  } catch {
+    try {
+      if (Date.now() - fs3.statSync(lockPath()).mtimeMs > LOCK_STALE_MS) {
+        fs3.rmSync(lockPath(), { recursive: true, force: true });
+        fs3.mkdirSync(lockPath());
+        return true;
+      }
+    } catch {
+    }
+    return false;
+  }
+}
+function releaseLock() {
+  fs3.rmSync(lockPath(), { recursive: true, force: true });
+}
+function sameDependencies(a, b) {
+  return JSON.stringify(Object.entries(a ?? {}).sort()) === JSON.stringify(Object.entries(b ?? {}).sort());
+}
+async function applyUpdate() {
+  const dir = installDir();
+  if (!dir) return { status: "not-installed" };
+  if (!takeLock()) return { status: "busy" };
+  try {
+    const pkg = await fetchPublishedPackage();
+    writeUpdateState({ checkedAt: Date.now(), latest: pkg.version });
+    if (compareVersions(pkg.version, VERSION) <= 0) return { status: "current", version: VERSION };
+    const bundle = await fetchFile("bin/moivault.js");
+    const skill = await fetchFile("skill/SKILL.md");
+    const text2 = bundle.toString("utf-8");
+    if (!text2.startsWith("#!/usr/bin/env node") || bundle.byteLength < 1e5 || !text2.includes(`"${pkg.version}"`)) {
+      throw new Error(`the downloaded bundle does not look like moivault ${pkg.version}`);
+    }
+    const pkgPath = path3.join(dir, "package.json");
+    const oldPkgRaw = fs3.readFileSync(pkgPath, "utf-8");
+    const oldPkg = JSON.parse(oldPkgRaw);
+    const newPkgRaw = JSON.stringify(pkg, null, 2) + "\n";
+    if (!sameDependencies(oldPkg.dependencies, pkg.dependencies)) {
+      fs3.writeFileSync(pkgPath, newPkgRaw);
+      const npm = spawnSync2("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+        cwd: dir,
+        stdio: ["ignore", fs3.openSync(path3.join(dir, "npm-install.log"), "w"), "inherit"],
+        timeout: 10 * 60 * 1e3
+      });
+      if (npm.status !== 0) {
+        fs3.writeFileSync(pkgPath, oldPkgRaw);
+        throw new Error(`installing dependencies failed (log: ${path3.join(dir, "npm-install.log")})`);
+      }
+    }
+    const shippedSkillPath = path3.join(dir, "skill", "SKILL.md");
+    const shippedHash = fs3.existsSync(shippedSkillPath) ? sha(fs3.readFileSync(shippedSkillPath)) : null;
+    let skills = 0;
+    for (const root of skillRoots()) {
+      const file = path3.join(root, "moivault", "SKILL.md");
+      try {
+        if (fs3.existsSync(file) && shippedHash && sha(fs3.readFileSync(file)) === shippedHash) {
+          fs3.writeFileSync(file, skill);
+          skills++;
+        }
+      } catch {
+      }
+    }
+    fs3.mkdirSync(path3.dirname(shippedSkillPath), { recursive: true });
+    fs3.writeFileSync(shippedSkillPath, skill);
+    const tmp = path3.join(dir, `moivault.js.${process.pid}.new`);
+    fs3.writeFileSync(tmp, bundle, { mode: 493 });
+    fs3.renameSync(tmp, path3.join(dir, "moivault.js"));
+    fs3.writeFileSync(pkgPath, newPkgRaw);
+    writeUpdateState({ updatedFrom: VERSION, updatedTo: pkg.version, lastError: void 0 });
+    return { status: "updated", from: VERSION, to: pkg.version, skills };
+  } catch (err) {
+    writeUpdateState({ lastError: err.message });
+    throw err;
+  } finally {
+    releaseLock();
+  }
+}
+function note(line) {
+  process.stderr.write(`moivault: ${line}
+`);
+}
+function updateNoticeBeforeCommand() {
+  if (checksDisabled()) return;
+  let state2;
+  try {
+    state2 = readUpdateState();
+  } catch {
+    return;
+  }
+  if (state2.updatedTo && compareVersions(VERSION, state2.updatedTo) >= 0) {
+    note(`updated ${state2.updatedFrom ?? "an older version"} \u2192 ${state2.updatedTo}.`);
+    writeUpdateState({ updatedFrom: void 0, updatedTo: void 0 });
+  }
+  const dir = installDir();
+  const stale = !state2.checkedAt || Date.now() - state2.checkedAt >= CHECK_INTERVAL_MS;
+  const newer = !!state2.latest && compareVersions(state2.latest, VERSION) > 0;
+  const auto = autoUpdateEnabled();
+  if (newer) {
+    if (!dir) note(`${state2.latest} is published (this is ${VERSION}, run from source).`);
+    else if (auto) note(`installing ${state2.latest} in the background (this is ${VERSION}); the next command uses it.`);
+    else note(`${state2.latest} is available (this is ${VERSION}). Run \`moivault update\`.`);
+  }
+  if (dir && (stale || newer && auto)) {
+    try {
+      writeUpdateState({ checkedAt: Date.now() });
+      const child = spawn(process.execPath, [path3.join(dir, "moivault.js"), "update", "--background"], {
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, MOIVAULT_NO_UPDATE_CHECK: "1" }
+      });
+      child.unref();
+    } catch {
+    }
+  }
+}
+function takeUpdateNotice() {
+  if (!pendingNotice || Date.now() - noticeShownAt < 60 * 60 * 1e3) return null;
+  noticeShownAt = Date.now();
+  return pendingNotice;
+}
+function startUpdateTimer() {
+  if (checksDisabled()) return;
+  const tick = async () => {
+    try {
+      const check = await checkForUpdate({ force: true });
+      if (!check.available || !check.latest) return;
+      if (installDir() && autoUpdateEnabled()) {
+        const result = await applyUpdate();
+        if (result.status === "updated") {
+          pendingNotice = `moivault was updated ${result.from} \u2192 ${result.to}. This MCP server is still running ${result.from}: restart it (or reload your agent) to use the new version.`;
+          noticeShownAt = 0;
+        }
+      } else {
+        pendingNotice = `moivault ${check.latest} is available (this server runs ${VERSION}). Ask the user to run \`moivault update\`, or call the vault_update tool.`;
+      }
+    } catch {
+    }
+  };
+  void tick();
+  setInterval(tick, CHECK_INTERVAL_MS).unref();
+}
+var REPO, BRANCH, LOCAL_SOURCE, CHECK_INTERVAL_MS, FETCH_TIMEOUT_MS, LOCK_STALE_MS, sha, pendingNotice, noticeShownAt;
+var init_update = __esm({
+  "src/core/update.ts"() {
+    "use strict";
+    init_config();
+    init_version();
+    REPO = "ashrithps/moivault";
+    BRANCH = process.env.MOIVAULT_BRANCH || "master";
+    LOCAL_SOURCE = process.env.MOIVAULT_LOCAL_SOURCE || "";
+    CHECK_INTERVAL_MS = 6 * 60 * 60 * 1e3;
+    FETCH_TIMEOUT_MS = 8e3;
+    LOCK_STALE_MS = 10 * 60 * 1e3;
+    sha = (b) => createHash("sha256").update(b).digest("hex");
+    pendingNotice = null;
+    noticeShownAt = 0;
+  }
+});
+
+// src/core/connection.ts
+import fs4 from "fs";
+import os3 from "os";
+import path4 from "path";
 import crypto7 from "crypto";
 async function loadConnectionSecrets() {
   if (secretsCache !== void 0) return secretsCache;
@@ -2651,7 +2943,7 @@ function sha256Hex(s) {
   return crypto7.createHash("sha256").update(s, "utf-8").digest("hex");
 }
 function machineLabel() {
-  return os2.hostname().replace(/\.local$/, "");
+  return os3.hostname().replace(/\.local$/, "");
 }
 function machinePlatform() {
   return process.platform === "linux" ? "linux" : "darwin";
@@ -2666,7 +2958,7 @@ async function claimPairing(pairToken, generateKeyPair2) {
     publicKey: bytesToBase64(keyPair.publicKey),
     credentialHash: sha256Hex(credential),
     label,
-    hostname: os2.hostname(),
+    hostname: os3.hostname(),
     platform: machinePlatform()
   });
   if (status === 410) {
@@ -2687,7 +2979,8 @@ async function waitForApproval(pending3, opts = {}) {
   for (; ; ) {
     const { status, data } = await postJson("/api/agent/token", {
       connectionId: pending3.connectionId,
-      credential: pending3.credential
+      credential: pending3.credential,
+      clientVersion: VERSION
     });
     if (status === 200 && data?.token) return { token: data.token, expiresAt: normalizeExpiry(data.expiresAt) };
     if (status === 410) throw new AgentHttpError(410, "DENIED", "The pairing was declined on your phone.");
@@ -2713,7 +3006,7 @@ async function storePairing(pending3, intendedClient2) {
     ...rest,
     connection: {
       label: pending3.label,
-      hostname: os2.hostname(),
+      hostname: os3.hostname(),
       fingerprint: pending3.fingerprint,
       pairedAt: Date.now(),
       ...intendedClient2 ? { intendedClient: intendedClient2 } : {}
@@ -2733,7 +3026,8 @@ async function getAgentToken() {
   if (!secrets) throw new Error("This machine is not paired \u2014 run `moivault auth pair <code>`");
   const { status, data } = await postJson("/api/agent/token", {
     connectionId: secrets.connectionId,
-    credential: secrets.credential
+    credential: secrets.credential,
+    clientVersion: VERSION
   });
   if (status === 200 && data?.token) {
     cachedToken = { token: data.token, expiresAt: normalizeExpiry(data.expiresAt) };
@@ -2745,6 +3039,13 @@ async function getAgentToken() {
   }
   if (status === 401 && (data?.code === "REVOKED" || data?.code === "EXPIRED")) {
     return disconnectMachine();
+  }
+  if (status === 426) {
+    const min = typeof data?.minVersion === "string" ? data.minVersion : "a newer version";
+    const { applyUpdate: applyUpdate2 } = await Promise.resolve().then(() => (init_update(), update_exports));
+    const result = await applyUpdate2().catch((err) => ({ status: "failed", message: err.message }));
+    const done = result.status === "updated" ? `Updated to ${result.to}: run the command again (restart the MCP server if an agent uses it).` : result.status === "failed" ? `Updating failed (${result.message}). Run \`moivault update\`, or reinstall with the command from the app.` : "Run `moivault update`, or reinstall with the command from the app.";
+    throw new AgentHttpError(426, "UPGRADE_REQUIRED", `Your vault needs moivault ${min} or newer (this is ${VERSION}). ${done}`);
   }
   if (status === 410) {
     return disconnectMachine("The pairing was declined on your phone.");
@@ -2766,9 +3067,9 @@ function agentErrorCode(err) {
 function removeLocalLibrary() {
   closeDatabase();
   const dir = getConfigDir();
-  const dbPath = loadConfig().dbPath ?? path3.join(dir, "vault.db");
+  const dbPath = loadConfig().dbPath ?? path4.join(dir, "vault.db");
   for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-    fs3.rmSync(file, { force: true });
+    fs4.rmSync(file, { force: true });
   }
 }
 async function disconnectMachine(message = DISCONNECTED_MESSAGE) {
@@ -2777,10 +3078,10 @@ async function disconnectMachine(message = DISCONNECTED_MESSAGE) {
     removeLocalLibrary();
     const dir = getConfigDir();
     for (const file of ["config.json", "secrets.json"]) {
-      fs3.rmSync(path3.join(dir, file), { force: true });
+      fs4.rmSync(path4.join(dir, file), { force: true });
     }
     try {
-      fs3.rmdirSync(dir);
+      fs4.rmdirSync(dir);
     } catch {
     }
   } finally {
@@ -2796,6 +3097,7 @@ var LEGACY_SECRET_KEYS, secretsCache, state, SENSITIVE_DOC_TYPES, AgentHttpError
 var init_connection = __esm({
   "src/core/connection.ts"() {
     "use strict";
+    init_version();
     init_keychain();
     init_config();
     init_keyExchange();
@@ -2843,14 +3145,14 @@ var init_connection = __esm({
 });
 
 // src/browser/ipc.ts
-import fs6 from "fs";
+import fs7 from "fs";
 import net from "net";
-import path6 from "path";
+import path7 from "path";
 import crypto10 from "crypto";
-import { spawn as spawn2 } from "child_process";
+import { spawn as spawn3 } from "child_process";
 function browserDir() {
-  const dir = path6.join(getConfigDir(), "browser");
-  fs6.mkdirSync(dir, { recursive: true, mode: 448 });
+  const dir = path7.join(getConfigDir(), "browser");
+  fs7.mkdirSync(dir, { recursive: true, mode: 448 });
   return dir;
 }
 function daemonError(message, code) {
@@ -2862,7 +3164,7 @@ function sendToDaemon(cmd, args = {}, timeoutMs = 33e4) {
   return new Promise((resolve, reject) => {
     let token;
     try {
-      token = fs6.readFileSync(tokenPath(), "utf-8").trim();
+      token = fs7.readFileSync(tokenPath(), "utf-8").trim();
     } catch {
       reject(daemonError("Browser is not running", "NOT_RUNNING"));
       return;
@@ -2906,8 +3208,8 @@ async function daemonRunning() {
 async function ensureDaemon(opts = {}) {
   if (await daemonRunning()) return;
   const script = process.argv[1];
-  const out = fs6.openSync(logPath(), "a", 384);
-  const child = spawn2(process.execPath, [script, "browser", "daemon", ...opts.headless ? ["--headless"] : []], {
+  const out = fs7.openSync(logPath(), "a", 384);
+  const child = spawn3(process.execPath, [script, "browser", "daemon", ...opts.headless ? ["--headless"] : []], {
     detached: true,
     stdio: ["ignore", out, out],
     env: process.env
@@ -2921,7 +3223,7 @@ async function ensureDaemon(opts = {}) {
   }
   let tail = "";
   try {
-    tail = fs6.readFileSync(logPath(), "utf-8").split("\n").slice(-8).join("\n");
+    tail = fs7.readFileSync(logPath(), "utf-8").split("\n").slice(-8).join("\n");
   } catch {
   }
   throw daemonError(`The browser did not start.${tail ? `
@@ -2932,9 +3234,9 @@ var init_ipc = __esm({
   "src/browser/ipc.ts"() {
     "use strict";
     init_config();
-    socketPath = () => path6.join(browserDir(), "daemon.sock");
-    tokenPath = () => path6.join(browserDir(), "daemon.token");
-    logPath = () => path6.join(browserDir(), "daemon.log");
+    socketPath = () => path7.join(browserDir(), "daemon.sock");
+    tokenPath = () => path7.join(browserDir(), "daemon.token");
+    logPath = () => path7.join(browserDir(), "daemon.log");
   }
 });
 
@@ -3375,26 +3677,26 @@ var init_pageScript = __esm({
 });
 
 // src/browser/engine.ts
-import fs7 from "fs";
-import path7 from "path";
+import fs8 from "fs";
+import path8 from "path";
 function profileDir() {
-  const dir = path7.join(browserDir(), "profile");
-  fs7.mkdirSync(dir, { recursive: true, mode: 448 });
-  fs7.chmodSync(dir, 448);
+  const dir = path8.join(browserDir(), "profile");
+  fs8.mkdirSync(dir, { recursive: true, mode: 448 });
+  fs8.chmodSync(dir, 448);
   return dir;
 }
 function downloadsDir() {
-  const dir = path7.join(browserDir(), "downloads");
-  fs7.mkdirSync(dir, { recursive: true, mode: 448 });
+  const dir = path8.join(browserDir(), "downloads");
+  fs8.mkdirSync(dir, { recursive: true, mode: 448 });
   return dir;
 }
 function writeProfilePrefs(dir) {
-  const prefsDir = path7.join(dir, "Default");
-  fs7.mkdirSync(prefsDir, { recursive: true });
-  const file = path7.join(prefsDir, "Preferences");
+  const prefsDir = path8.join(dir, "Default");
+  fs8.mkdirSync(prefsDir, { recursive: true });
+  const file = path8.join(prefsDir, "Preferences");
   let prefs = {};
   try {
-    prefs = JSON.parse(fs7.readFileSync(file, "utf-8"));
+    prefs = JSON.parse(fs8.readFileSync(file, "utf-8"));
   } catch {
   }
   prefs.autofill = { ...prefs.autofill ?? {}, profile_enabled: false, credit_card_enabled: false, enabled: false };
@@ -3404,7 +3706,7 @@ function writeProfilePrefs(dir) {
   prefs.session = { ...prefs.session ?? {}, restore_on_startup: 5 };
   prefs.download = { ...prefs.download ?? {}, prompt_for_download: false, default_directory: downloadsDir() };
   prefs.browser = { ...prefs.browser ?? {}, has_seen_welcome_page: true };
-  fs7.writeFileSync(file, JSON.stringify(prefs));
+  fs8.writeFileSync(file, JSON.stringify(prefs));
 }
 async function launchBrowser(opts = {}) {
   const { chromium } = await import("patchright");
@@ -3653,7 +3955,7 @@ var daemon_exports = {};
 __export(daemon_exports, {
   runDaemon: () => runDaemon
 });
-import fs8 from "fs";
+import fs9 from "fs";
 import net2 from "net";
 import crypto12 from "crypto";
 function resolveSecret(spec) {
@@ -3962,7 +4264,7 @@ function enqueue(fn) {
 function cleanupFiles() {
   for (const f of [socketPath(), tokenPath()]) {
     try {
-      fs8.unlinkSync(f);
+      fs9.unlinkSync(f);
     } catch {
     }
   }
@@ -4019,7 +4321,7 @@ async function runDaemon(opts = {}) {
         handoff: () => handoff ? { reason: handoff.reason, since: handoff.since } : null,
         finishHandoff: () => handoff?.done()
       });
-      fs8.writeFileSync(`${browserDir()}/live.url`, live.url + "\n", { mode: 384 });
+      fs9.writeFileSync(`${browserDir()}/live.url`, live.url + "\n", { mode: 384 });
       log(`live view on 127.0.0.1:${live.port}`);
     } catch (err) {
       log("live view failed to start:", err.message);
@@ -4065,8 +4367,8 @@ async function runDaemon(opts = {}) {
     server.once("error", reject);
     server.listen(socketPath(), () => resolve());
   });
-  fs8.chmodSync(socketPath(), 384);
-  fs8.writeFileSync(tokenPath(), token, { mode: 384 });
+  fs9.chmodSync(socketPath(), 384);
+  fs9.writeFileSync(tokenPath(), token, { mode: 384 });
   log(`listening (pid ${process.pid})`);
   process.on("SIGTERM", () => void shutdown(0));
   process.on("SIGINT", () => void shutdown(0));
@@ -4177,7 +4479,7 @@ ${r.text}${more}`, tab) };
             case "scroll":
               return el.scrollIntoViewIfNeeded({ timeout });
             case "upload": {
-              if (typeof text2 !== "string" || !fs8.existsSync(text2)) throw coded("upload needs an existing file path in text", "BAD_ARGS");
+              if (typeof text2 !== "string" || !fs9.existsSync(text2)) throw coded("upload needs an existing file path in text", "BAD_ARGS");
               return el.setInputFiles(text2);
             }
             default:
@@ -5133,17 +5435,17 @@ init_database();
 init_vault();
 init_sync();
 init_crypto();
-import fs5 from "fs";
-import path5 from "path";
-import os5 from "os";
+import fs6 from "fs";
+import path6 from "path";
+import os6 from "os";
 import crypto8 from "crypto";
 
 // src/core/thumbnail.ts
-import { spawn } from "child_process";
+import { spawn as spawn2 } from "child_process";
 import { createRequire } from "module";
-import fs4 from "fs";
-import path4 from "path";
-import os3 from "os";
+import fs5 from "fs";
+import path5 from "path";
+import os4 from "os";
 var MAX_SIDE = 720;
 var JPEG_QUALITY = 82;
 function canHaveThumbnail(mimeType) {
@@ -5174,15 +5476,15 @@ async function renderPdfFirstPage(filePath) {
   const { createCanvas } = await import("@napi-rs/canvas");
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const assets = pdfjsAssetDir();
-  const data = new Uint8Array(await fs4.promises.readFile(filePath));
+  const data = new Uint8Array(await fs5.promises.readFile(filePath));
   const pdf = await pdfjs.getDocument({
     data,
     disableFontFace: true,
     verbosity: 0,
     // Without these, a PDF that leans on the standard 14 fonts or on CJK
     // character maps renders with missing text.
-    standardFontDataUrl: path4.join(assets, "standard_fonts") + path4.sep,
-    cMapUrl: path4.join(assets, "cmaps") + path4.sep,
+    standardFontDataUrl: path5.join(assets, "standard_fonts") + path5.sep,
+    cMapUrl: path5.join(assets, "cmaps") + path5.sep,
     cMapPacked: true
   }).promise;
   try {
@@ -5201,7 +5503,7 @@ async function renderPdfFirstPage(filePath) {
 }
 async function renderImage(filePath) {
   const { createCanvas, loadImage } = await import("@napi-rs/canvas");
-  const image = await loadImage(await fs4.promises.readFile(filePath));
+  const image = await loadImage(await fs5.promises.readFile(filePath));
   const scale = Math.min(1, MAX_SIDE / Math.max(image.width, image.height));
   const canvas = createCanvas(Math.max(1, Math.round(image.width * scale)), Math.max(1, Math.round(image.height * scale)));
   const ctx = canvas.getContext("2d");
@@ -5212,29 +5514,29 @@ async function renderImage(filePath) {
 }
 function pdfjsAssetDir() {
   const require2 = createRequire(import.meta.url);
-  return path4.dirname(require2.resolve("pdfjs-dist/package.json"));
+  return path5.dirname(require2.resolve("pdfjs-dist/package.json"));
 }
 async function renderWithMacTools(filePath, mimeType) {
-  const tmpDir = await fs4.promises.mkdtemp(path4.join(os3.tmpdir(), "vault-thumb-"));
-  const destJpeg = path4.join(tmpDir, "thumb.jpg");
+  const tmpDir = await fs5.promises.mkdtemp(path5.join(os4.tmpdir(), "vault-thumb-"));
+  const destJpeg = path5.join(tmpDir, "thumb.jpg");
   try {
     if (mimeType === "application/pdf") {
       await runCommand("qlmanage", ["-t", "-s", String(MAX_SIDE), "-o", tmpDir, filePath]);
-      const png = (await fs4.promises.readdir(tmpDir)).find((f) => f.endsWith(".png"));
+      const png = (await fs5.promises.readdir(tmpDir)).find((f) => f.endsWith(".png"));
       if (!png) throw new Error("qlmanage produced no image");
-      await runCommand("sips", ["-s", "format", "jpeg", path4.join(tmpDir, png), "--out", destJpeg]);
+      await runCommand("sips", ["-s", "format", "jpeg", path5.join(tmpDir, png), "--out", destJpeg]);
     } else {
       await runCommand("sips", ["-Z", String(MAX_SIDE), "-s", "format", "jpeg", filePath, "--out", destJpeg]);
     }
-    return new Uint8Array(await fs4.promises.readFile(destJpeg));
+    return new Uint8Array(await fs5.promises.readFile(destJpeg));
   } finally {
-    await fs4.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {
+    await fs5.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {
     });
   }
 }
 function runCommand(cmd, args) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { stdio: "ignore" });
+    const proc = spawn2(cmd, args, { stdio: "ignore" });
     proc.on("error", reject);
     proc.on("exit", (code) => code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}`)));
   });
@@ -5303,7 +5605,7 @@ init_connection();
 init_config();
 init_secretSeal();
 init_database();
-import os4 from "os";
+import os5 from "os";
 function buildDocPayload(doc, extras = {}) {
   return {
     title: doc.title,
@@ -5327,7 +5629,7 @@ function buildDocPayload(doc, extras = {}) {
 function savedByNow(client2) {
   return {
     client: client2.key,
-    connectionLabel: loadConfig().connection?.label ?? os4.hostname().replace(/\.local$/, ""),
+    connectionLabel: loadConfig().connection?.label ?? os5.hostname().replace(/\.local$/, ""),
     at: Date.now()
   };
 }
@@ -5790,10 +6092,10 @@ function registerDocCommands(program2) {
       }
       const ext = document.mimeType ? { "application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" }[document.mimeType] ?? "bin" : "bin";
       const safeName = (document.title || "document").replace(/[/\\:*?"<>|]/g, "_");
-      const outputPath = opts.output || path5.join(os5.homedir(), "Downloads", `${safeName}.${ext}`);
-      const dir = path5.dirname(outputPath);
-      if (!fs5.existsSync(dir)) fs5.mkdirSync(dir, { recursive: true });
-      fs5.writeFileSync(outputPath, fileBytes);
+      const outputPath = opts.output || path6.join(os6.homedir(), "Downloads", `${safeName}.${ext}`);
+      const dir = path6.dirname(outputPath);
+      if (!fs6.existsSync(dir)) fs6.mkdirSync(dir, { recursive: true });
+      fs6.writeFileSync(outputPath, fileBytes);
       if (isJson) {
         output({ status: "downloaded", path: outputPath, size: fileBytes.length });
       } else {
@@ -5867,8 +6169,8 @@ function registerDocCommands(program2) {
       }
       const spaceId = document.vaultId ?? config.vaultId ?? void 0;
       const ext = { "application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic" }[document.mimeType] ?? "bin";
-      const tmpDir = fs5.mkdtempSync(path5.join(os5.tmpdir(), "vault-preview-"));
-      const tmpFile = path5.join(tmpDir, `file.${ext}`);
+      const tmpDir = fs6.mkdtempSync(path6.join(os6.tmpdir(), "vault-preview-"));
+      const tmpFile = path6.join(tmpDir, `file.${ext}`);
       let docKey = null;
       try {
         const downloadInfo = await convex.action(api.r2Assets.requestFileDownloadUrl, {
@@ -5879,7 +6181,7 @@ function registerDocCommands(program2) {
         if (!response.ok) throw new Error(`download failed: ${response.status}`);
         docKey = unwrapDocumentKey(document.encryptedDocKey, document);
         const fileBytes = decrypt(new Uint8Array(await response.arrayBuffer()), docKey);
-        fs5.writeFileSync(tmpFile, fileBytes);
+        fs6.writeFileSync(tmpFile, fileBytes);
         report(await attachPreview(convex, {
           docId: document.id,
           vaultId: spaceId,
@@ -5892,7 +6194,7 @@ function registerDocCommands(program2) {
         report(`skipped: ${err.message}`);
       } finally {
         docKey?.fill(0);
-        fs5.rmSync(tmpDir, { recursive: true, force: true });
+        fs6.rmSync(tmpDir, { recursive: true, force: true });
       }
     }
     if (isJson) output({ status: "done", results });
@@ -5906,8 +6208,8 @@ function registerDocCommands(program2) {
       if (opts.content) {
         content = opts.content;
       } else if (opts.file) {
-        const filePath = path5.resolve(opts.file);
-        if (!fs5.existsSync(filePath)) {
+        const filePath = path6.resolve(opts.file);
+        if (!fs6.existsSync(filePath)) {
           const msg = `File not found: ${filePath}`;
           if (isJson) {
             output({ error: msg });
@@ -5916,7 +6218,7 @@ function registerDocCommands(program2) {
           }
           process.exit(1);
         }
-        content = fs5.readFileSync(filePath, "utf-8");
+        content = fs6.readFileSync(filePath, "utf-8");
       } else if (!process.stdin.isTTY) {
         const chunks = [];
         for await (const chunk of process.stdin) chunks.push(chunk);
@@ -6067,8 +6369,8 @@ function registerDocCommands(program2) {
       if (opts.content) {
         content = opts.content;
       } else if (opts.file) {
-        const filePath = path5.resolve(opts.file);
-        if (!fs5.existsSync(filePath)) {
+        const filePath = path6.resolve(opts.file);
+        if (!fs6.existsSync(filePath)) {
           const msg = `File not found: ${filePath}`;
           if (isJson) {
             output({ error: msg });
@@ -6077,7 +6379,7 @@ function registerDocCommands(program2) {
           }
           process.exit(1);
         }
-        content = fs5.readFileSync(filePath, "utf-8");
+        content = fs6.readFileSync(filePath, "utf-8");
       } else if (!process.stdin.isTTY) {
         const chunks = [];
         for await (const chunk of process.stdin) chunks.push(chunk);
@@ -6210,8 +6512,8 @@ function registerDocCommands(program2) {
     await requireDirectWrite(isJson, void 0, true);
     const results = [];
     for (const filePath of filePaths) {
-      const resolvedPath = path5.resolve(filePath);
-      if (!fs5.existsSync(resolvedPath)) {
+      const resolvedPath = path6.resolve(filePath);
+      if (!fs6.existsSync(resolvedPath)) {
         if (isJson) {
           results.push({ error: "File not found", path: resolvedPath });
           continue;
@@ -6220,8 +6522,8 @@ function registerDocCommands(program2) {
           continue;
         }
       }
-      const fileName = path5.basename(resolvedPath);
-      const ext = path5.extname(resolvedPath).toLowerCase().slice(1);
+      const fileName = path6.basename(resolvedPath);
+      const ext = path6.extname(resolvedPath).toLowerCase().slice(1);
       const mimeType = {
         pdf: "application/pdf",
         jpg: "image/jpeg",
@@ -6234,7 +6536,7 @@ function registerDocCommands(program2) {
       }[ext] ?? "application/octet-stream";
       const isTextFile = mimeType === "text/plain" || mimeType === "text/markdown" || ext === "md" || ext === "txt";
       try {
-        const fileBuffer = fs5.readFileSync(resolvedPath);
+        const fileBuffer = fs6.readFileSync(resolvedPath);
         const fileBytes = new Uint8Array(fileBuffer);
         if (isTextFile) {
           const content = fileBuffer.toString("utf-8");
@@ -6269,7 +6571,7 @@ function registerDocCommands(program2) {
           const vaultId2 = wrapped2.spaceId ?? void 0;
           const localDoc2 = {
             id: docId2,
-            title: extracted2.title || path5.basename(fileName, path5.extname(fileName)),
+            title: extracted2.title || path6.basename(fileName, path6.extname(fileName)),
             rawText: extracted2.rawText || content,
             markdownContent: content,
             type: extracted2.type || "note",
@@ -6516,7 +6818,7 @@ function registerDocCommands(program2) {
         if (isJson) {
           results.push({ error: msg, file: filePath });
         } else {
-          console.error(`Upload failed (${path5.basename(filePath)}): ${msg}`);
+          console.error(`Upload failed (${path6.basename(filePath)}): ${msg}`);
         }
       }
     }
@@ -7244,6 +7546,77 @@ function registerChunkCommands(program2) {
   });
 }
 
+// src/cli/commands/update.ts
+init_config();
+init_update();
+init_version();
+function registerUpdateCommand(program2) {
+  program2.command("update").description("Update moivault to the latest version (installs run this on their own unless --auto off)").option("--check", "Only report whether an update is available").option("--auto <on|off>", "Turn automatic background updates on or off").option("--background", "Internal: the quiet run the CLI starts by itself").action(async (opts) => {
+    const isJson = shouldOutputJson(program2.opts());
+    if (opts.background) {
+      try {
+        const check2 = await checkForUpdate({ force: true });
+        if (check2.available && autoUpdateEnabled()) await applyUpdate();
+      } catch {
+      }
+      return;
+    }
+    if (opts.auto !== void 0) {
+      const on = opts.auto === "on";
+      if (!on && opts.auto !== "off") {
+        console.error("Use --auto on or --auto off.");
+        process.exit(1);
+      }
+      updateConfig({ autoUpdate: on });
+      if (isJson) output({ autoUpdate: on });
+      else console.log(on ? "  Automatic updates are on." : "  Automatic updates are off. Run `moivault update` to update.");
+      return;
+    }
+    const dir = installDir();
+    const check = await checkForUpdate({ force: true });
+    const state2 = readUpdateState();
+    if (opts.check || !dir) {
+      const info = {
+        current: VERSION,
+        latest: check.latest,
+        updateAvailable: check.available,
+        autoUpdate: autoUpdateEnabled(),
+        installed: !!dir,
+        ...state2.lastError ? { lastError: state2.lastError } : {}
+      };
+      if (isJson) output(info);
+      else {
+        console.log(`  This is moivault ${VERSION}.`);
+        if (check.latest === null) console.log("  Couldn't reach GitHub to check for a newer version.");
+        else if (check.available) console.log(`  ${check.latest} is available.${dir ? " Run `moivault update`." : ""}`);
+        else console.log("  It's the latest version.");
+        if (!dir) console.log("  This copy runs from source, so it isn't updated here: pull and rebuild instead.");
+        console.log(`  Automatic updates: ${autoUpdateEnabled() ? "on" : "off"}.`);
+      }
+      return;
+    }
+    try {
+      const result = await applyUpdate();
+      if (isJson) output(result);
+      else if (result.status === "updated") {
+        console.log(`  \u2713 Updated moivault ${result.from} \u2192 ${result.to}.`);
+        if (result.skills) console.log(`  \u2713 Refreshed the moivault skill for ${result.skills} agent${result.skills === 1 ? "" : "s"}.`);
+        console.log("  Agents using `moivault mcp` pick it up when they restart the server.");
+      } else if (result.status === "current") console.log(`  moivault ${result.version} is the latest version.`);
+      else if (result.status === "busy") console.log("  An update is already running. Try again in a minute.");
+    } catch (err) {
+      const message = err.message;
+      if (isJson) output({ error: message });
+      else console.error(`  \u2717 Update failed: ${message}`);
+      process.exit(1);
+    }
+  });
+}
+
+// src/cli/index.ts
+init_update();
+init_version();
+
 // src/cli/commands/context.ts
 init_database();
 init_vault();
@@ -7814,8 +8187,8 @@ function buildPathIndex() {
   for (const [id, p] of byId) byPath.set(p, id);
   return { byId, byPath, rows };
 }
-function resolvePath(index3, path12) {
-  return index3.byPath.get(normalizePathQuery(path12)) ?? null;
+function resolvePath(index3, path13) {
+  return index3.byPath.get(normalizePathQuery(path13)) ?? null;
 }
 
 // src/cli/commands/ls.ts
@@ -7878,30 +8251,30 @@ function registerLsCommand(program2) {
 // src/cli/commands/browser.ts
 init_ipc();
 init_site();
-import fs9 from "fs";
-import path8 from "path";
-import { spawn as spawn3 } from "child_process";
+import fs10 from "fs";
+import path9 from "path";
+import { spawn as spawn4 } from "child_process";
 async function confirmOnTerminal(prompt, expected) {
   let fd;
   try {
-    fd = fs9.openSync("/dev/tty", "r+");
+    fd = fs10.openSync("/dev/tty", "r+");
   } catch {
     return false;
   }
   try {
-    fs9.writeSync(fd, prompt);
+    fs10.writeSync(fd, prompt);
     const buf = Buffer.alloc(256);
-    const n = fs9.readSync(fd, buf, 0, 256, null);
+    const n = fs10.readSync(fd, buf, 0, 256, null);
     return buf.subarray(0, n).toString("utf-8").trim().toLowerCase() === expected.toLowerCase();
   } catch {
     return false;
   } finally {
-    fs9.closeSync(fd);
+    fs10.closeSync(fd);
   }
 }
 function openInBrowser(url) {
   const cmd = process.platform === "darwin" ? "open" : "xdg-open";
-  spawn3(cmd, [url], { stdio: "ignore", detached: true }).unref();
+  spawn4(cmd, [url], { stdio: "ignore", detached: true }).unref();
 }
 function registerBrowserCommands(program2) {
   const browser = program2.command("browser").description("The Vault Browser: a Chrome agents drive without seeing your secrets");
@@ -7973,19 +8346,19 @@ function registerBrowserCommands(program2) {
       process.exitCode = 1;
       return;
     }
-    const file = path8.join(browserDir(), "allowed-sites.json");
+    const file = path9.join(browserDir(), "allowed-sites.json");
     let sites = [];
     try {
-      sites = JSON.parse(fs9.readFileSync(file, "utf-8"));
+      sites = JSON.parse(fs10.readFileSync(file, "utf-8"));
     } catch {
     }
     if (!sites.includes(site)) sites.push(site);
-    fs9.writeFileSync(file, JSON.stringify(sites), { mode: 384 });
+    fs10.writeFileSync(file, JSON.stringify(sites), { mode: 384 });
     console.log(`  Agents may fill vault secrets into ${site}. (On a paired machine your phone is asked instead.)`);
   });
   browser.command("log").description("Last lines of the browser's log (secrets are masked in it)").action(() => {
     try {
-      console.log(fs9.readFileSync(logPath(), "utf-8").split("\n").slice(-40).join("\n"));
+      console.log(fs10.readFileSync(logPath(), "utf-8").split("\n").slice(-40).join("\n"));
     } catch {
       console.log("  No log yet.");
     }
@@ -8117,7 +8490,7 @@ init_client();
 
 // src/core/auditDetail.ts
 init_connection();
-import path9 from "path";
+import path10 from "path";
 var SAFE_STRING_ARGS = /* @__PURE__ */ new Set([
   "query",
   "path",
@@ -8170,7 +8543,7 @@ function redactArgs(raw, stringLimit = 200, listLimit = 50) {
     } else if (Array.isArray(value) && SAFE_LIST_ARGS.has(key)) {
       args[key] = value.filter((v) => typeof v === "string").slice(0, listLimit).map((v) => clip(v, 64));
     } else if (typeof value === "string" && key === "filePath") {
-      args.fileName = clip(path9.basename(value), stringLimit);
+      args.fileName = clip(path10.basename(value), stringLimit);
     } else {
       omitted.push(key);
     }
@@ -8314,8 +8687,8 @@ init_granted();
 init_secrets();
 
 // src/browser/tools.ts
-import fs10 from "fs";
-import path10 from "path";
+import fs11 from "fs";
+import path11 from "path";
 import { z } from "zod";
 init_ipc();
 init_connection();
@@ -8351,7 +8724,7 @@ function currentTask(client2) {
 var grantKey = (client2, rec, site) => `${client2}|${rec.docId}|${rec.field}|${site}`;
 function locallyAllowed(site) {
   try {
-    const sites = JSON.parse(fs10.readFileSync(path10.join(browserDir(), "allowed-sites.json"), "utf-8"));
+    const sites = JSON.parse(fs11.readFileSync(path11.join(browserDir(), "allowed-sites.json"), "utf-8"));
     return sites.includes(site);
   } catch {
     return false;
@@ -8638,7 +9011,9 @@ function registerBrowserTools(server2, clientOf) {
 
 // src/mcp/server.ts
 init_secretSeal();
-var MCP_SERVER_VERSION = "0.3.5";
+init_update();
+init_version();
+var MCP_SERVER_VERSION = VERSION;
 var stagedDropFiles = /* @__PURE__ */ new Map();
 var hasSyncedThisSession = false;
 function errorMessage(error) {
@@ -8904,6 +9279,10 @@ function createMcpServer(options = {}) {
           resultCount: error ? void 0 : resultCountOf(result),
           error
         });
+        const notice = takeUpdateNotice();
+        if (notice && Array.isArray(result?.content)) {
+          result.content.push({ type: "text", text: `[moivault] ${notice}` });
+        }
         return result;
       } catch (err) {
         recordActivity(clientOf(), name, argIds, { args: args2, error: errorMessage(err) });
@@ -8912,6 +9291,27 @@ function createMcpServer(options = {}) {
     };
     return register(...args);
   };
+  server2.tool(
+    "vault_update",
+    "Check for a newer moivault and, with install=true, install it. The new version is used once this MCP server restarts.",
+    {
+      install: z2.boolean().default(false).describe("Install the update now (default: only check)")
+    },
+    async ({ install }) => {
+      const check = await checkForUpdate({ force: true });
+      if (!install || !check.available) {
+        return json({ current: check.current, latest: check.latest, updateAvailable: check.available });
+      }
+      const result = await applyUpdate();
+      if (result.status === "updated") {
+        return json({ ...result, message: `Installed ${result.to}. This server still runs ${result.from} until it restarts \u2014 ask the user to restart it or reload the agent.` });
+      }
+      if (result.status === "not-installed") {
+        return json({ ...result, message: "This moivault runs from source, not from install.sh, so it can't update itself." });
+      }
+      return json(result);
+    }
+  );
   server2.tool(
     "vault_search",
     "Search documents in the vault using full-text and/or semantic vector search. Results include a path.",
@@ -9108,11 +9508,11 @@ function createMcpServer(options = {}) {
       value: z2.string().describe("New value (for tags: comma-separated)"),
       reason: z2.string().optional().describe("Why, in a sentence \u2014 shown to the user if approval is needed")
     },
-    async ({ id: rawId, path: path12, field, value, reason }) => {
+    async ({ id: rawId, path: path13, field, value, reason }) => {
       await ensureConnectionState();
-      const id = resolveDocRef({ id: rawId, path: path12 });
+      const id = resolveDocRef({ id: rawId, path: path13 });
       const doc = id ? getDocumentById(id) : null;
-      if (!id || !doc) return notFound({ id: rawId, path: path12 });
+      if (!id || !doc) return notFound({ id: rawId, path: path13 });
       const direct = writeGoesDirect(doc.vaultId, false);
       const parsed = field === "tags" ? value.split(",").map((t) => t.trim()) : value;
       let updatedDoc;
@@ -9154,11 +9554,11 @@ function createMcpServer(options = {}) {
       ...docRefShape,
       reason: z2.string().optional().describe("Why, in a sentence \u2014 shown to the user if approval is needed")
     },
-    async ({ id: rawId, path: path12, reason }) => {
+    async ({ id: rawId, path: path13, reason }) => {
       await ensureConnectionState();
-      const id = resolveDocRef({ id: rawId, path: path12 });
+      const id = resolveDocRef({ id: rawId, path: path13 });
       const doc = id ? getDocumentById(id) : null;
-      if (!id || !doc) return notFound({ id: rawId, path: path12 });
+      if (!id || !doc) return notFound({ id: rawId, path: path13 });
       const convex = await authenticateConvexClient();
       const outcome = await commitDelete({ convex, doc, client: clientOf(), tool: "vault_doc_delete", reason });
       if (outcome.status === "pending_approval") return pendingResult(outcome, { id, title: doc.title });
@@ -9217,16 +9617,16 @@ function createMcpServer(options = {}) {
       } else {
         fileBytes = rawBytes;
       }
-      const { default: fs12 } = await import("fs");
-      const { default: path12 } = await import("path");
-      const { default: os7 } = await import("os");
+      const { default: fs13 } = await import("fs");
+      const { default: path13 } = await import("path");
+      const { default: os8 } = await import("os");
       const mime = doc.mimeType ?? doc.fileAssetMimeType;
       const ext = mime ? { "application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" }[mime] ?? "bin" : "bin";
       const safeName = (doc.title || "document").replace(/[/\\:*?"<>|]/g, "_");
-      const finalPath = outputPath || path12.join(os7.homedir(), "Downloads", `${safeName}.${ext}`);
-      const dir = path12.dirname(finalPath);
-      if (!fs12.existsSync(dir)) fs12.mkdirSync(dir, { recursive: true });
-      fs12.writeFileSync(finalPath, fileBytes);
+      const finalPath = outputPath || path13.join(os8.homedir(), "Downloads", `${safeName}.${ext}`);
+      const dir = path13.dirname(finalPath);
+      if (!fs13.existsSync(dir)) fs13.mkdirSync(dir, { recursive: true });
+      fs13.writeFileSync(finalPath, fileBytes);
       return json({ status: "downloaded", id, path: finalPath, size: fileBytes.length, title: doc.title });
     }
   );
@@ -9267,15 +9667,15 @@ function createMcpServer(options = {}) {
     { filePath: z2.string().describe("Absolute path to the file") },
     async ({ filePath }) => {
       await ensureConnectionState();
-      const { default: fs12 } = await import("fs");
-      const { default: path12 } = await import("path");
+      const { default: fs13 } = await import("fs");
+      const { default: path13 } = await import("path");
       const crypto15 = await import("crypto");
-      if (!fs12.existsSync(filePath)) return json({ error: "File not found" });
+      if (!fs13.existsSync(filePath)) return json({ error: "File not found" });
       const direct = writeGoesDirect(void 0, true);
-      const fileBuffer = fs12.readFileSync(filePath);
+      const fileBuffer = fs13.readFileSync(filePath);
       const fileBytes = new Uint8Array(fileBuffer);
-      const fileName = path12.basename(filePath);
-      const ext = path12.extname(filePath).toLowerCase().slice(1);
+      const fileName = path13.basename(filePath);
+      const ext = path13.extname(filePath).toLowerCase().slice(1);
       const mimeType = { pdf: "application/pdf", jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp", heic: "image/heic" }[ext] ?? "application/octet-stream";
       const hash = crypto15.createHash("sha256").update(fileBytes).digest("hex");
       const docId = hash;
@@ -9493,13 +9893,13 @@ ${args.content}` });
       content: z2.string().describe("New markdown/text content"),
       reason: z2.string().optional().describe("Why, in a sentence \u2014 shown to the user if approval is needed")
     },
-    async ({ docId: rawId, path: path12, content, reason }) => {
+    async ({ docId: rawId, path: path13, content, reason }) => {
       await ensureConnectionState();
       const contentBytes = new TextEncoder().encode(content);
       if (contentBytes.byteLength > 200 * 1024) return json({ error: "Content exceeds 200KB limit" });
-      const docId = resolveDocRef({ id: rawId, path: path12 });
+      const docId = resolveDocRef({ id: rawId, path: path13 });
       const localDoc = docId ? getDocumentById(docId) : null;
-      if (!docId || !localDoc) return notFound({ id: rawId, path: path12 });
+      if (!docId || !localDoc) return notFound({ id: rawId, path: path13 });
       const convex = await authenticateConvexClient();
       const extracted = await convex.action(api.proxy.processText, { textContent: content, fileName: localDoc.title });
       const docKey = localDoc.encryptedDocKey && localDoc.encryptedDocKey.length > 0 ? unwrapDocumentKey(localDoc.encryptedDocKey, localDoc) : generateDocumentKey();
@@ -9570,10 +9970,10 @@ ${args.content}` });
     "vault_ls",
     "List a folder of the vault like a filesystem: vault/<space>/<person>/<file>. Start at 'vault/'. On a file path, returns that file's summary.",
     { path: z2.string().default("vault/").describe("Folder or file path, e.g. vault/ or vault/family/priya") },
-    async ({ path: path12 }) => {
+    async ({ path: path13 }) => {
       await ensureSynced();
       const index3 = getBrowseIndex();
-      const query = normalizePathQuery(path12);
+      const query = normalizePathQuery(path13);
       const fileId = index3.byPath.get(query);
       if (fileId) {
         const row = index3.rowById.get(fileId);
@@ -9626,10 +10026,10 @@ ${args.content}` });
       depth: z2.number().int().min(1).max(3).default(2).describe("1 = spaces, 2 = people, 3 = files"),
       path: z2.string().optional().describe("Start below this folder instead of the root")
     },
-    async ({ depth, path: path12 }) => {
+    async ({ depth, path: path13 }) => {
       await ensureSynced();
       const index3 = getBrowseIndex();
-      const root = normalizePathQuery(path12);
+      const root = normalizePathQuery(path13);
       const prefix = root ? `${root}/` : "";
       const tree = { children: /* @__PURE__ */ new Map(), count: 0 };
       for (const [id, p] of index3.byId) {
@@ -9987,14 +10387,16 @@ async function startMcpServer() {
   const server2 = createMcpServer();
   const transport = new StdioServerTransport();
   await server2.connect(transport);
+  startUpdateTimer();
 }
 
 // src/mcp/rest.ts
+init_version();
 import http3 from "http";
-import { spawn as spawn4 } from "child_process";
-import fs11 from "fs";
-import os6 from "os";
-import path11 from "path";
+import { spawn as spawn5 } from "child_process";
+import fs12 from "fs";
+import os7 from "os";
+import path12 from "path";
 import crypto13 from "crypto";
 var DEFAULT_PORT2 = 8797;
 var DEFAULT_PUBLIC_URL = "https://moivaultmcp.wiloop.io";
@@ -10009,7 +10411,7 @@ var nextId = 1;
 var pending2 = /* @__PURE__ */ new Map();
 var downloadTokens = /* @__PURE__ */ new Map();
 function inferContentType(filePath) {
-  const ext = path11.extname(filePath).toLowerCase();
+  const ext = path12.extname(filePath).toLowerCase();
   if (ext === ".pdf") return "application/pdf";
   if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
   if (ext === ".png") return "image/png";
@@ -10033,7 +10435,7 @@ function safeFilename(name) {
   return (name || "document").replace(/[/\\:*?"<>|\r\n]/g, "_");
 }
 function headerFilename(name, filePath) {
-  const ext = path11.extname(filePath);
+  const ext = path12.extname(filePath);
   const base = safeFilename(name).replace(/[^\x20-\x7E]/g, "_").trim() || "document";
   return `${base}${ext}`;
 }
@@ -10094,7 +10496,7 @@ function startMcp() {
   const command = bin || process.execPath;
   const args = bin ? ["mcp"] : [process.argv[1], "mcp"];
   console.log(`[moivault-rest] spawning MCP child: ${command} ${args.join(" ")}`);
-  mcp = spawn4(command, args, {
+  mcp = spawn5(command, args, {
     env: { ...process.env, NO_COLOR: "1" },
     stdio: ["pipe", "pipe", "pipe"]
   });
@@ -10144,7 +10546,7 @@ async function initializeMcp() {
     params: {
       protocolVersion: "2025-03-26",
       capabilities: {},
-      clientInfo: { name: "moivault-rest", version: "1.0.0" }
+      clientInfo: { name: "moivault-rest", version: VERSION }
     }
   };
   await new Promise((resolve, reject) => {
@@ -10191,12 +10593,12 @@ async function downloadDocument(id) {
   const meta = await callTool("vault_doc_get", { id });
   if (meta?.error) throw Object.assign(new Error(meta.error), { statusCode: 404 });
   const ext = extensionForMime(meta?.mimeType);
-  const tmpDir = fs11.mkdtempSync(path11.join(os6.tmpdir(), "moivault-rest-"));
-  const outputPath = path11.join(tmpDir, `${safeFilename(id)}.${ext}`);
+  const tmpDir = fs12.mkdtempSync(path12.join(os7.tmpdir(), "moivault-rest-"));
+  const outputPath = path12.join(tmpDir, `${safeFilename(id)}.${ext}`);
   const result = await callTool("vault_doc_download", { id, outputPath }, 18e4);
   if (result?.error) throw Object.assign(new Error(result.error), { statusCode: 404 });
   if (!result?.path) throw new Error("download did not return a path");
-  const stat = fs11.statSync(result.path);
+  const stat = fs12.statSync(result.path);
   return {
     path: result.path,
     title: result.title || meta?.title || id,
@@ -10217,11 +10619,11 @@ function cleanupDownloads() {
     if (entry.expiresAt > now) continue;
     downloadTokens.delete(token);
     try {
-      fs11.unlinkSync(entry.path);
+      fs12.unlinkSync(entry.path);
     } catch {
     }
     try {
-      fs11.rmdirSync(path11.dirname(entry.path));
+      fs12.rmdirSync(path12.dirname(entry.path));
     } catch {
     }
   }
@@ -10238,10 +10640,10 @@ async function uploadFromUrl(sourceUrl) {
   const arrayBuffer = await response.arrayBuffer();
   if (arrayBuffer.byteLength > MAX_UPLOAD_BYTES) throw Object.assign(new Error("sourceUrl file too large"), { statusCode: 413 });
   const pathname = decodeURIComponent(parsed.pathname);
-  const basename = safeFilename(path11.basename(pathname) || "upload.bin");
-  const tmpDir = fs11.mkdtempSync(path11.join(os6.tmpdir(), "moivault-upload-"));
-  const filePath = path11.join(tmpDir, basename.includes(".") ? basename : `${basename}.bin`);
-  fs11.writeFileSync(filePath, Buffer.from(arrayBuffer));
+  const basename = safeFilename(path12.basename(pathname) || "upload.bin");
+  const tmpDir = fs12.mkdtempSync(path12.join(os7.tmpdir(), "moivault-upload-"));
+  const filePath = path12.join(tmpDir, basename.includes(".") ? basename : `${basename}.bin`);
+  fs12.writeFileSync(filePath, Buffer.from(arrayBuffer));
   return filePath;
 }
 function routeParams(pathname, prefix, suffix = "") {
@@ -10259,7 +10661,7 @@ async function handleDownloadToken(req, res, token) {
     return json2(res, 404, { error: "download link expired or not found" });
   }
   const disposition = new URL(req.url || "/", "http://x").searchParams.get("disposition") === "inline" ? "inline" : "attachment";
-  const body = fs11.readFileSync(entry.path);
+  const body = fs12.readFileSync(entry.path);
   res.writeHead(200, {
     "content-type": entry.contentType,
     "content-length": body.byteLength,
@@ -10322,11 +10724,11 @@ async function handle(req, res, key) {
       return json2(res, 200, await callTool("vault_doc_upload", { filePath }, 3e5));
     } finally {
       try {
-        fs11.unlinkSync(filePath);
+        fs12.unlinkSync(filePath);
       } catch {
       }
       try {
-        fs11.rmdirSync(path11.dirname(filePath));
+        fs12.rmdirSync(path12.dirname(filePath));
       } catch {
       }
     }
@@ -10352,7 +10754,7 @@ async function handle(req, res, key) {
   if (docFileId && req.method === "GET") {
     const file = await downloadDocument(docFileId);
     try {
-      const bodyBytes = fs11.readFileSync(file.path);
+      const bodyBytes = fs12.readFileSync(file.path);
       res.writeHead(200, {
         "content-type": file.contentType,
         "content-length": bodyBytes.byteLength,
@@ -10362,11 +10764,11 @@ async function handle(req, res, key) {
       return;
     } finally {
       try {
-        fs11.unlinkSync(file.path);
+        fs12.unlinkSync(file.path);
       } catch {
       }
       try {
-        fs11.rmdirSync(path11.dirname(file.path));
+        fs12.rmdirSync(path12.dirname(file.path));
       } catch {
       }
     }
@@ -10481,7 +10883,7 @@ function openApiSpec(publicUrl) {
     info: {
       title: "moivault Document Vault API",
       description: "REST API over the encrypted moivault CLI/MCP server for Custom GPT Actions. Read endpoints automatically run moivault's incremental sync before returning data. Use /context for natural-language RAG over vector-indexed chunks, /search with mode=hybrid for normal lookup, and /search with mode=vector when semantic matching matters. After finding a document, fetch metadata, text, fields, or create a short-lived download link for original files.",
-      version: "1.0.0"
+      version: VERSION
     },
     servers: [{ url: publicUrl, description: "Production" }],
     security: [{ bearerAuth: [] }],
@@ -10694,9 +11096,10 @@ async function startRestServer() {
 }
 
 // src/mcp/serve.ts
+init_update();
 import http4 from "http";
 import crypto14 from "crypto";
-import { spawn as spawn5, spawnSync as spawnSync2 } from "child_process";
+import { spawn as spawn6, spawnSync as spawnSync3 } from "child_process";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 init_keychain();
@@ -10754,6 +11157,7 @@ async function startServe(opts = {}) {
   const port = opts.port ?? DEFAULT_SERVE_PORT;
   const secret = await getServeSecret(!!opts.rotate);
   await loadConnectionSecrets();
+  startUpdateTimer();
   const transports = /* @__PURE__ */ new Map();
   const httpServer = http4.createServer(async (req, res) => {
     try {
@@ -10827,12 +11231,12 @@ async function startServe(opts = {}) {
   return { port: actualPort, secret, localUrl, publicUrl, close };
 }
 function hasCloudflared() {
-  const r = spawnSync2("sh", ["-c", "command -v cloudflared"], { encoding: "utf-8" });
+  const r = spawnSync3("sh", ["-c", "command -v cloudflared"], { encoding: "utf-8" });
   return r.status === 0 && r.stdout.trim().length > 0;
 }
 function startTunnel(port) {
   return new Promise((resolve) => {
-    const child = spawn5("cloudflared", ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${port}`], {
+    const child = spawn6("cloudflared", ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${port}`], {
       stdio: ["ignore", "pipe", "pipe"]
     });
     let settled = false;
@@ -10916,8 +11320,9 @@ function commandArgs(key, actionCommand) {
 }
 var reporting = null;
 var program = new Command();
-program.name("moivault").description("CLI for Vault \u2014 encrypted document management for agents and humans").version("0.3.5").option("--json", "Force JSON output").option("--pretty", "Force human-readable output").option("--db <path>", "Custom SQLite database path").option("--vault-id <id>", "Target specific vault").option("--verbose", "Enable debug logging").option("--reveal", "Show secret values (ID, account, card numbers) unmasked \u2014 asks your phone first on a paired machine").hook("preAction", async (thisCommand, actionCommand) => {
+program.name("moivault").description("CLI for Vault \u2014 encrypted document management for agents and humans").version(VERSION).option("--json", "Force JSON output").option("--pretty", "Force human-readable output").option("--db <path>", "Custom SQLite database path").option("--vault-id <id>", "Target specific vault").option("--verbose", "Enable debug logging").option("--reveal", "Show secret values (ID, account, card numbers) unmasked \u2014 asks your phone first on a paired machine").hook("preAction", async (thisCommand, actionCommand) => {
   const commandName = actionCommand.name();
+  if (!["update", "mcp", "serve", "rest"].includes(commandName)) updateNoticeBeforeCommand();
   const parentName = actionCommand.parent?.name();
   const skipAutoUnlock = parentName === "auth" || commandName === "unlock" || commandName === "lock";
   if (skipAutoUnlock) return;
@@ -10988,6 +11393,7 @@ registerContextCommand(program);
 registerLifestyleCommands(program);
 registerLsCommand(program);
 registerBrowserCommands(program);
+registerUpdateCommand(program);
 program.command("mcp").description("Start MCP server (stdio transport) for Claude Desktop, Cursor, etc.").action(async () => {
   await startMcpServer();
 });
