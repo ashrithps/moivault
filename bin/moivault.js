@@ -505,7 +505,7 @@ var VERSION;
 var init_version = __esm({
   "src/version.ts"() {
     "use strict";
-    VERSION = true ? "0.4.0" : "0.0.0-dev";
+    VERSION = true ? "0.4.1" : "0.0.0-dev";
   }
 });
 
@@ -5485,7 +5485,12 @@ async function renderPdfFirstPage(filePath) {
     // character maps renders with missing text.
     standardFontDataUrl: path5.join(assets, "standard_fonts") + path5.sep,
     cMapUrl: path5.join(assets, "cmaps") + path5.sep,
-    cMapPacked: true
+    cMapPacked: true,
+    // The image decoders for CCITT fax and JBIG2 (what office scanners
+    // write), JPEG 2000, and ICC colour all load from here. Without it those
+    // images fail to decode and the page renders white.
+    wasmUrl: path5.join(assets, "wasm") + path5.sep,
+    iccUrl: path5.join(assets, "iccs") + path5.sep
   }).promise;
   try {
     const page = await pdf.getPage(1);
@@ -5496,10 +5501,34 @@ async function renderPdfFirstPage(filePath) {
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+    const undecodable = undecodableImages(page);
+    if (undecodable > 0) {
+      throw new Error(`pdf.js could not decode ${undecodable} image(s) on page 1`);
+    }
+    if (isBlank(ctx.getImageData(0, 0, canvas.width, canvas.height).data)) {
+      throw new Error("page 1 rendered blank");
+    }
     return new Uint8Array(await canvas.encode("jpeg", JPEG_QUALITY));
   } finally {
     await pdf.destroy();
   }
+}
+function undecodableImages(page) {
+  const { objs, commonObjs } = page;
+  let count = 0;
+  for (const pool of [objs, commonObjs]) {
+    if (!pool || typeof pool[Symbol.iterator] !== "function") continue;
+    for (const [id, data] of pool) {
+      if (data == null && /(^|_)(img|mask)_/.test(id)) count++;
+    }
+  }
+  return count;
+}
+function isBlank(rgba) {
+  for (let i = 0; i < rgba.length; i += 4) {
+    if (rgba[i] < 250 || rgba[i + 1] < 250 || rgba[i + 2] < 250) return false;
+  }
+  return true;
 }
 async function renderImage(filePath) {
   const { createCanvas, loadImage } = await import("@napi-rs/canvas");
